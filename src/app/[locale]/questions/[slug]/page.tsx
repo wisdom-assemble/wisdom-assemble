@@ -2,6 +2,7 @@ import { notFound } from 'next/navigation'
 import { headers } from 'next/headers'
 import { getTranslations, getLocale } from 'next-intl/server'
 import { routing, INDEXABLE_LOCALES } from '@/i18n/routing'
+import { i18nCols, i18nMerge } from '@/lib/i18nFields'
 import Header from '@/components/Header'
 import AnswerForm from '@/components/AnswerForm'
 import { AcceptButton, GiveUpButton, RematchButton, EscalateHardButton } from '@/components/QuestionActions'
@@ -69,16 +70,19 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const tenantId = await getTenantId()
   const supabase = await createClient()
 
+  const locale = await getLocale()
+  // 翻訳は表示中の言語と、hreflang の判定に使うインデックス対象の言語（en/ja）だけ読む（2026-10-16）
+  const metaLocales = [locale, ...INDEXABLE_LOCALES]
   const { data: q } = await supabase
     .from('questions')
-    .select('title, body, title_i18n, body_i18n, source_locale')
+    .select(`title, body, source_locale, ${i18nCols('title_i18n', metaLocales)}, ${i18nCols('body_i18n', [locale])}`)
     .eq('tenant_id', tenantId)
     .eq('slug', slug)
     .single()
+    .then((r) => ({ ...r, data: i18nMerge(i18nMerge(r.data as any, 'title_i18n', metaLocales), 'body_i18n', [locale]) }))
 
   if (!q) return {}
 
-  const locale = await getLocale()
   const titleI18n = (q.title_i18n ?? {}) as Record<string, string>
   const bodyI18n = (q.body_i18n ?? {}) as Record<string, string>
   const title = titleI18n[locale] ?? q.title
@@ -148,12 +152,19 @@ export default async function QuestionPage({ params, searchParams }: Props) {
 
   const { data: question, error: qErr } = await supabase
     .from('questions')
-    .select('*, profiles!questions_user_id_fkey(username, display_name), matched_b_id, matched_b_deadline, matched_c_id, matched_c_deadline')
+    // 翻訳は表示中の言語だけ読む（以前は '*' で8言語ぶん丸ごと・2026-10-16）。ip_address は読まない
+    .select(`id, tenant_id, user_id, title, body, slug, status, ai_answer, ai_answered_at, solved_at, solved_by, view_count, created_at, updated_at, ai_score, matched_b_id, matched_b_deadline, matched_c_id, matched_c_deadline, time_limit_hours, owner_reviewed_at, tags, source_locale, ${i18nCols('title_i18n', [locale])}, ${i18nCols('body_i18n', [locale])}, ${i18nCols('tags_i18n', [locale], true)}, profiles!questions_user_id_fkey(username, display_name)`)
     .eq('tenant_id', tenantId)
     .eq('slug', slug)
     .maybeSingle()
+    .then((r) => ({ ...r, data: r.data && ['title_i18n', 'body_i18n', 'tags_i18n'].reduce((row, col) => i18nMerge(row, col, [locale]), r.data as any) }))
 
-  if (qErr) console.error('question fetch error:', JSON.stringify(qErr))
+  if (qErr) {
+    console.error('question fetch error:', JSON.stringify(qErr))
+    // 【2026-10-16】DBの失敗を「ページが無い（404）」にしない。404だとGoogleに「消えた」と思われる。
+    // エラー（5xx）なら一時的な不具合として、あとで読み直してもらえる（10/8の停止の後に見つかった）。
+    throw new Error('question fetch failed')
+  }
   if (!question) notFound()
 
   // 構造化データ(JSON-LD)のurl項目用。generateMetadata の canonical と同じ基準で言語を決める
@@ -164,9 +175,11 @@ export default async function QuestionPage({ params, searchParams }: Props) {
 
   const { data: answers } = await supabase
     .from('answers')
-    .select('*, profiles(username, display_name)')
+    // 翻訳は表示中の言語だけ読む（以前は '*' で全回答の8言語ぶん・2026-10-16）
+    .select(`id, question_id, tenant_id, user_id, body, is_ai, is_accepted, created_at, updated_at, ai_score, source_locale, ${i18nCols('body_i18n', [locale])}, profiles(username, display_name)`)
     .eq('question_id', question.id)
     .order('created_at', { ascending: true })
+    .then((r) => ({ ...r, data: r.data && (r.data as any[]).map((a) => i18nMerge(a, 'body_i18n', [locale])) }))
 
   // 質問者・回答者の表示名とアクティブ称号を取得（このテナントの tenant_profiles のみ）。
   // 表示名は profiles ではなく tenant_profiles を正とする（マイページの編集を反映するため）。
@@ -259,14 +272,14 @@ export default async function QuestionPage({ params, searchParams }: Props) {
         .join(',')
       const { data: similar } = await supabase
         .from('questions')
-        .select('id, title, title_i18n, slug')
+        .select(`id, title, ${i18nCols('title_i18n', [locale])}, slug`)
         .eq('tenant_id', tenantId)
         .eq('status', 'solved')
         .neq('id', question.id)
         .or(orFilter)
         .limit(4)
       // 表示言語のタイトルで出す（以前は英語画面でも原文タイトルだった・2026-10-07）
-      similarQuestions = (similar ?? []).map((sq: any) => ({
+      similarQuestions = ((similar ?? []) as any[]).map((sq) => i18nMerge(sq, 'title_i18n', [locale])).map((sq: any) => ({
         id: sq.id,
         slug: sq.slug,
         title: (sq.title_i18n as Record<string, string> | null)?.[locale] ?? sq.title,

@@ -5,6 +5,7 @@ import { TENANT_SKILL_OPTIONS } from '@/lib/skillTags'
 import PortalTenantSearch from '@/components/PortalTenantSearch'
 import PortalLanguageSwitcher from '@/components/PortalLanguageSwitcher'
 import WisdomAssembleWordmark from '@/components/WisdomAssembleWordmark'
+import { i18nCols, i18nMerge } from '@/lib/i18nFields'
 
 // AdSense/Stripe Connect審査用バージョンでは、審査を混乱させないよう
 // 実際に稼働中の2テナントのみをカード表示する（他ジャンルへの言及なし）。
@@ -66,23 +67,27 @@ async function fetchExamples(admin: Admin, tenantId: string, locale: string): Pr
   const base = `https://${getPublicSubdomain(tenantId)}.wisdomassemble.com/${locale}/questions/`
   const examples: PortalExample[] = []
 
+  // 翻訳は表示中の言語だけ読む（8言語ぶん丸ごと読まない・2026-10-16）
+  const L = [locale]
   // AIが答えた例：AI回答済みの最新の質問と、そのAI回答
   const { data: aiQuestion } = await admin
     .from('questions')
-    .select('id, slug, title, title_i18n')
+    .select(`id, slug, title, ${i18nCols('title_i18n', L)}`)
     .eq('tenant_id', tenantId)
     .eq('status', 'ai_answered')
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle()
+    .then((r) => ({ ...r, data: i18nMerge(r.data as any, 'title_i18n', L) }))
   if (aiQuestion) {
     const { data: aiAnswer } = await admin
       .from('answers')
-      .select('body, body_i18n')
+      .select(`body, ${i18nCols('body_i18n', L)}`)
       .eq('question_id', aiQuestion.id)
       .eq('is_ai', true)
       .limit(1)
       .maybeSingle()
+      .then((r) => ({ ...r, data: i18nMerge(r.data as any, 'body_i18n', L) }))
     if (aiAnswer) {
       examples.push({
         kind: 'ai',
@@ -97,17 +102,18 @@ async function fetchExamples(admin: Admin, tenantId: string, locale: string): Pr
   // 人間が答えた例：ベストアンサーに選ばれた人間の回答（新しい順・短すぎるものは後回し）
   const { data: acceptedRows } = await admin
     .from('answers')
-    .select('question_id, user_id, body, body_i18n')
+    .select(`question_id, user_id, body, ${i18nCols('body_i18n', L)}`)
     .eq('tenant_id', tenantId)
     .eq('is_ai', false)
     .eq('is_accepted', true)
     .order('created_at', { ascending: false })
     .limit(10)
-  const accepted = acceptedRows ?? []
+  const accepted = ((acceptedRows ?? []) as any[]).map((a) => i18nMerge(a, 'body_i18n', L))
   const picked = accepted.find((a) => (a.body ?? '').length >= HUMAN_EXAMPLE_MIN_CHARS) ?? accepted[0]
   if (picked) {
     const [{ data: humanQuestion }, { data: tenantProfile }, { data: profile }] = await Promise.all([
-      admin.from('questions').select('slug, title, title_i18n').eq('id', picked.question_id).maybeSingle(),
+      admin.from('questions').select(`slug, title, ${i18nCols('title_i18n', L)}`).eq('id', picked.question_id).maybeSingle()
+        .then((r) => ({ ...r, data: i18nMerge(r.data as any, 'title_i18n', L) })),
       admin.from('tenant_profiles').select('display_name').eq('tenant_id', tenantId).eq('user_id', picked.user_id).maybeSingle(),
       admin.from('profiles').select('username').eq('id', picked.user_id).maybeSingle(),
     ])
@@ -148,16 +154,22 @@ async function fetchMoreQuestions(admin: Admin, tenantId: string, locale: string
     .limit(40)
   const answeredIds = [...new Set((recentAnswers ?? []).map((a) => a.question_id as string))]
 
+  // 翻訳は表示中の言語だけ読む（2026-10-16）
+  const L = [locale]
+  const cols = `id, slug, title, ${i18nCols('title_i18n', L)}`
+  type Row = { id: string; slug: string; title: string; title_i18n: unknown }
+  const merge = (rows: unknown) => ((rows ?? []) as Row[]).map((q) => i18nMerge(q, 'title_i18n', L))
   const [{ data: answeredRows }, { data: newestRows }] = await Promise.all([
     answeredIds.length > 0
-      ? admin.from('questions').select('id, slug, title, title_i18n').in('id', answeredIds)
-      : Promise.resolve({ data: [] as { id: string; slug: string; title: string; title_i18n: unknown }[] }),
+      ? admin.from('questions').select(cols).in('id', answeredIds).then((r) => ({ data: merge(r.data) }))
+      : Promise.resolve({ data: [] as Row[] }),
     admin
       .from('questions')
-      .select('id, slug, title, title_i18n')
+      .select(cols)
       .eq('tenant_id', tenantId)
       .order('created_at', { ascending: false })
-      .limit(MORE_QUESTIONS_COUNT + 2),
+      .limit(MORE_QUESTIONS_COUNT + 2)
+      .then((r) => ({ data: merge(r.data) })),
   ])
   // .in() は順序を保たないので、回答が新しい順に並べ直す
   const answeredById = new Map((answeredRows ?? []).map((q) => [q.id, q]))
@@ -176,6 +188,69 @@ async function fetchMoreQuestions(admin: Admin, tenantId: string, locale: string
   return links
 }
 
+/* 【2026-10-16】ルートのカードの中身（テナント情報・回答例・ほかの質問・タグ）を、言語ごとに5分間覚えておく。
+   それまではルートを開くたびにDBへ約21回問い合わせ、回答の8言語ぶんの本文まで毎回読んでいた
+   （10/8の本番停止＝Supabaseのメモリ不足の一因）。中身は公開情報だけで、ログイン状態には関係しない。
+   ⚠️回答が付いてからルートの「ほかの質問」に出るまで、最大5分遅れる。
+   ⚠️取得に失敗した回は覚えない（失敗した表示を5分間出し続けない）。 */
+const PORTAL_CACHE_MS = 5 * 60 * 1000
+type PortalData = Awaited<ReturnType<typeof loadPortalData>>
+const portalCache = new Map<string, { at: number; data: Promise<PortalData> }>()
+
+async function loadPortalData(locale: string) {
+  const admin = getAdminClient()
+  // page.tsxのタグライン取得と同じ .eq(...).single() の形に揃える
+  // （.in()での一括取得だと本番で稀に color_theme が取得できないことがあったため）
+  const [results, examplesByTenant] = await Promise.all([
+    Promise.all(
+      REVIEW_TENANT_IDS.map((tenantId) =>
+        admin.from('tenants').select('*').eq('id', tenantId).single()
+      )
+    ),
+    // 回答例の取得に失敗してもポータル自体は出す（カードが回答例なしになるだけ）
+    Promise.all(
+      REVIEW_TENANT_IDS.map(async (tenantId) => {
+        try {
+          const examples = await fetchExamples(admin, tenantId, locale)
+          const more = await fetchMoreQuestions(admin, tenantId, locale, examples.map((e) => e.href))
+          return { examples, more, ok: true }
+        } catch (e) {
+          console.error(`[PortalHome] examples fetch failed for ${tenantId}:`, e)
+          return { examples: [] as PortalExample[], more: [] as PortalQuestionLink[], ok: false }
+        }
+      })
+    ),
+  ])
+
+  /* 【2026-08-23】検索の材料に「実際に投稿された質問のタグ」を足す。
+     Fender / ファズ / Klon Centaur / Genelec / MOTU のように、利用者が実際に打ちそうな
+     固有名詞はここにしか無い。しかも質問を投稿するたび勝手に増えるので、
+     テナントが育つほど検索が強くなり、運用の手間はゼロ。
+     ⚠️表示するテナントぶんだけ・上限2000行に絞っている。テナントや質問が大幅に増えて
+     ここが重くなったら、タグの集計を別テーブル/ビューに切り出すこと。 */
+  const { data: tagRows, error: tagError } = await admin
+    .from('questions')
+    .select('tenant_id, tags')
+    .in('tenant_id', REVIEW_TENANT_IDS)
+    .limit(2000)
+
+  const ok = results.every((r) => !r.error) && examplesByTenant.every((e) => e.ok) && !tagError
+  return { results, examplesByTenant, tagRows, ok }
+}
+
+function getPortalData(locale: string): Promise<PortalData> {
+  const hit = portalCache.get(locale)
+  if (hit && Date.now() - hit.at < PORTAL_CACHE_MS) return hit.data
+  // 同時に来たリクエストは同じ取得を待つ（取得中に何本も同じ問い合わせを出さない）
+  const data = loadPortalData(locale)
+  portalCache.set(locale, { at: Date.now(), data })
+  data.then(
+    (d) => { if (!d.ok) portalCache.delete(locale) },
+    () => portalCache.delete(locale),
+  )
+  return data
+}
+
 // wisdomassemble.com（ルートドメイン）専用のポータルページ。
 // 各ジャンル別サブドメインへの入口。まだCloudflareのCustom Domain設定が
 // 済んでいないテナントは「準備中」バッジを表示し、リンクを無効化する。
@@ -192,41 +267,8 @@ export default async function PortalHome() {
   const tQuestion = await getTranslations('questionPage')
   const tHow = await getTranslations('howItWorksPage')
 
-  const admin = getAdminClient()
-  // page.tsxのタグライン取得と同じ .eq(...).single() の形に揃える
-  // （.in()での一括取得だと本番で稀に color_theme が取得できないことがあったため）
-  const [results, examplesByTenant] = await Promise.all([
-    Promise.all(
-      REVIEW_TENANT_IDS.map((tenantId) =>
-        admin.from('tenants').select('*').eq('id', tenantId).single()
-      )
-    ),
-    // 回答例の取得に失敗してもポータル自体は出す（カードが回答例なしになるだけ）
-    Promise.all(
-      REVIEW_TENANT_IDS.map(async (tenantId) => {
-        try {
-          const examples = await fetchExamples(admin, tenantId, locale)
-          const more = await fetchMoreQuestions(admin, tenantId, locale, examples.map((e) => e.href))
-          return { examples, more }
-        } catch (e) {
-          console.error(`[PortalHome] examples fetch failed for ${tenantId}:`, e)
-          return { examples: [] as PortalExample[], more: [] as PortalQuestionLink[] }
-        }
-      })
-    ),
-  ])
+  const { results, examplesByTenant, tagRows } = await getPortalData(locale)
 
-  /* 【2026-08-23】検索の材料に「実際に投稿された質問のタグ」を足す。
-     Fender / ファズ / Klon Centaur / Genelec / MOTU のように、利用者が実際に打ちそうな
-     固有名詞はここにしか無い。しかも質問を投稿するたび勝手に増えるので、
-     テナントが育つほど検索が強くなり、運用の手間はゼロ。
-     ⚠️表示するテナントぶんだけ・上限2000行に絞っている。テナントや質問が大幅に増えて
-     ここが重くなったら、タグの集計を別テーブル/ビューに切り出すこと。 */
-  const { data: tagRows } = await admin
-    .from('questions')
-    .select('tenant_id, tags')
-    .in('tenant_id', REVIEW_TENANT_IDS)
-    .limit(2000)
   const questionTagsByTenant: Record<string, Set<string>> = {}
   for (const row of tagRows ?? []) {
     const set = (questionTagsByTenant[row.tenant_id] ??= new Set<string>())

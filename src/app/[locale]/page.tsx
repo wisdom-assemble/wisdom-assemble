@@ -3,6 +3,7 @@ import type { Metadata } from 'next'
 import { headers } from 'next/headers'
 import { getTranslations, getLocale, getMessages } from 'next-intl/server'
 import { routing, INDEXABLE_LOCALES } from '@/i18n/routing'
+import { i18nCols, i18nMerge } from '@/lib/i18nFields'
 import { buildHomeTitle } from '@/lib/pageMeta'
 import { Link } from '@/i18n/navigation'
 import Header from '@/components/Header'
@@ -207,7 +208,8 @@ async function QuestionResults({
 
   let query = supabase
     .from('questions')
-    .select('id, title, title_i18n, slug, status, user_id, tags, matched_b_id, matched_c_id, created_at, view_count, profiles!questions_user_id_fkey(username, display_name)', { count: 'exact' })
+    // 翻訳は表示中の言語だけ読む（8言語ぶん丸ごと読まない・2026-10-16）
+    .select(`id, title, ${i18nCols('title_i18n', [locale])}, slug, status, user_id, tags, matched_b_id, matched_c_id, created_at, view_count, profiles!questions_user_id_fkey(username, display_name)`, { count: 'exact' })
     .eq('tenant_id', tenantId)
     .order('created_at', { ascending: false })
     .range(offset, offset + PAGE_SIZE - 1)
@@ -233,7 +235,8 @@ async function QuestionResults({
     query = query.contains('tags', [tag.trim()])
   }
 
-  const { data: questions, count } = await query
+  const { data: questionRows, count } = await query
+  const questions = ((questionRows ?? []) as any[]).map((qq) => i18nMerge(qq, 'title_i18n', [locale]))
   const totalPages = Math.ceil((count ?? 0) / PAGE_SIZE)
 
   // 表示名は tenant_profiles を正とする（マイページの編集を反映）。
@@ -260,10 +263,10 @@ async function QuestionResults({
   if (listedIds.length > 0) {
     const { data: tagRows, error: tagErr } = await supabase
       .from('questions')
-      .select('id, tags_i18n')
+      .select(`id, ${i18nCols('tags_i18n', [locale], true)}`)
       .in('id', listedIds)
     if (!tagErr) {
-      for (const row of tagRows ?? []) {
+      for (const row of ((tagRows ?? []) as any[]).map((r) => i18nMerge(r, 'tags_i18n', [locale]))) {
         const labels = (row.tags_i18n as Record<string, string[]> | null)?.[locale]
         if (Array.isArray(labels)) tagLabelsById[row.id] = labels
       }

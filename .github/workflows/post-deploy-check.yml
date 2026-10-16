@@ -38,6 +38,10 @@ on:
         description: '正常でも1回だけ再ビルドする（自動再ビルドの経路が動くかの試験用）'
         type: boolean
         default: false
+      simulate_db_down:
+        description: 'DB停止を装ってジョブを失敗させる（通知メールが届くかの試験用）'
+        type: boolean
+        default: false
 
 # pushのときだけ実行中のチェックを打ち切る。定期チェックは前の回（再ビルド待ちの途中など）を打ち切らずに順番を待つ
 concurrency:
@@ -59,6 +63,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_WAIT: ${{ inputs.wait_seconds }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          SIMULATE_DB_DOWN: ${{ inputs.simulate_db_down }}
           # 再ビルド後の待ち時間
           REBUILD_WAIT: 300
           # 48回中この回数以上失敗したら異常（正常時は0回）
@@ -82,7 +87,7 @@ jobs:
             fails=0; total=0
             for round in $(seq 1 "${1:-6}"); do
               for u in $URLS; do
-                code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$u" || echo 000)
+                code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$u" || echo 000)
                 total=$((total+1))
                 if [ "$code" != "200" ]; then fails=$((fails+1)); echo "  $code $u"; fi
                 sleep 0.5
@@ -96,9 +101,31 @@ jobs:
 
           rebuilds=0
           # push時：Cloudflareのビルドとデプロイは通常2〜3分。余裕を見て5分待つ。手動実行時は入力値（既定0）。定期実行は待たない
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then wait="${DISPATCH_WAIT:-0}"
-          elif [ "$EVENT_NAME" = "schedule" ]; then wait=0
-          else wait=300; fi
+          # 待ち時間は上の DB確認の前に済ませた（push は5分・手動は入力値）
+          wait=0
+
+          # 【2026-10-16】DB（Supabase）が応答しているかを先に見る（/api/health・8秒で503）。
+          # 10/8の停止はDBの窓口の無応答で、ページを何回測っても「待たされる」だけで区別できず、
+          # 再ビルドしても直らず、確認に時間がかかりすぎてジョブが打ち切られ、通知メールも届かなかった。
+          # → DBが止まっていたら、再ビルドせずにすぐジョブを失敗させる（＝GitHubから通知メール）。
+          # ⚠️404（確認口がまだ無い版）は「判定できない」として素通りする。
+          db_check() {
+            if [ "${SIMULATE_DB_DOWN:-false}" = "true" ]; then echo "🧪 試験：DB停止を装う"; return 1; fi
+            for i in 1 2; do
+              hc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://wisdomassemble.com/api/health" || echo 000)
+              echo "DB確認 ${i}回目: ${hc}"
+              if [ "$hc" = "200" ] || [ "$hc" = "404" ]; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then sleep "${DISPATCH_WAIT:-0}"; DISPATCH_WAIT=0; fi
+          if [ "$EVENT_NAME" = "push" ]; then sleep 300; fi
+          if ! db_check; then
+            echo "::error::データベース（Supabase）が応答していません。再ビルドでは直りません。Safariで https://supabase.com/dashboard/project/scnkpmxvtwtsxzbhfdnf/settings/general を開き「Restart project」を押してください"
+            exit 1
+          fi
 
           # 定期実行：まず8回だけ。2回以上失敗したときだけ、下の48回で確かめる
           if [ "$EVENT_NAME" = "schedule" ]; then

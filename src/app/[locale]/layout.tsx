@@ -41,9 +41,17 @@ const FALLBACK_DESCRIPTION_MAP: Record<string, string> = {
 
 // 【2026-07-30】generateMetadata と layout 本体が同じ tenants 行を別々に取得していて、
 // 1リクエストでDB往復とCPUが二重になっていた。Reactのcache()でリクエスト内メモ化し1回にする。
+// 【2026-10-16】さらに、テナント行（名前・色など・めったに変わらない）を5分間覚えておく。
+// 全ページの表示のたびにDBへ問い合わせていた（10/8の本番停止＝Supabaseのメモリ不足の対策）。
+// 取得できなかった回は覚えない。⚠️テナントの色や説明文を変えたら、反映まで最大5分かかる。
+const TENANT_CACHE_MS = 5 * 60 * 1000
+const tenantCache = new Map<string, { at: number; data: Record<string, any> }>()
 const getTenantRecord = cache(async (tenantId: string) => {
+  const hit = tenantCache.get(tenantId)
+  if (hit && Date.now() - hit.at < TENANT_CACHE_MS) return hit.data
   const supabase = await createClient()
   const { data } = await supabase.from('tenants').select('*').eq('id', tenantId).single()
+  if (data) tenantCache.set(tenantId, { at: Date.now(), data })
   return data
 })
 
